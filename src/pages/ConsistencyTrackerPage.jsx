@@ -3,8 +3,12 @@ import { Link } from 'react-router-dom';
 import {
   Area,
   AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   ResponsiveContainer,
+  Line,
+  LineChart,
   Tooltip,
   XAxis,
   YAxis,
@@ -79,11 +83,13 @@ function OverviewDonut({ activeDays }) {
 }
 
 export function ConsistencyTrackerPage() {
-  const { activeSubjects, consistency, consistencySummary, settings, today } = useDerivedData();
+  const { activeSubjects, consistency, consistencySummary, dailyTasks, studySessions, settings, today } = useDerivedData();
   const toggleConsistencyDay = usePrepStore((s) => s.toggleConsistencyDay);
   const updateSettings = usePrepStore((s) => s.updateSettings);
 
   const [periodDays, setPeriodDays] = useState(30);
+  const [activityMetric, setActivityMetric] = useState('tasks');
+  const [chartType, setChartType] = useState('area');
   const [matrixView, setMatrixView] = useState('matrix');
   const [selectedSubjectId, setSelectedSubjectId] = useState(activeSubjects[0]?.id || '');
   const selectedSubject =
@@ -91,10 +97,50 @@ export function ConsistencyTrackerPage() {
 
   const anchorDate = settings.consistencyStartDate || today;
 
-  const activitySeries = useMemo(
-    () => buildActivitySeries(consistencySummary.dateTotals, periodDays, today),
-    [consistencySummary.dateTotals, periodDays, today]
-  );
+  const activityNames = {
+    tasks: 'Tasks completed',
+    sessions: 'Study sessions',
+    subjects: 'Subjects studied',
+  };
+  const activitySeries = useMemo(() => {
+    const series = buildActivitySeries(consistencySummary.dateTotals, periodDays, today);
+    const completedTasks = new Map();
+    const sessions = new Map();
+    const subjectsByDate = new Map();
+
+    for (const task of dailyTasks) {
+      if (task.status !== 'completed') continue;
+      const date = String(task.completedAt || task.date || '').slice(0, 10);
+      if (!date || date > today) continue;
+      completedTasks.set(date, (completedTasks.get(date) || 0) + 1);
+    }
+    for (const session of studySessions) {
+      if (session.completionStatus !== 'Completed' || !session.date || session.date > today) continue;
+      sessions.set(session.date, (sessions.get(session.date) || 0) + 1);
+    }
+    for (const subject of activeSubjects) {
+      for (const [date, done] of Object.entries(consistency[subject.id] || {})) {
+        if (!done || date > today) continue;
+        if (!subjectsByDate.has(date)) subjectsByDate.set(date, new Set());
+        subjectsByDate.get(date).add(subject.id);
+      }
+    }
+
+    return series.map((day) => {
+      const subjectsStudied = subjectsByDate.get(day.date)?.size || day.subjectsStudied || 0;
+      const completedTaskCount = completedTasks.get(day.date) || 0;
+      const studySessionCount = sessions.get(day.date) || 0;
+      return {
+        ...day,
+        subjectsStudied,
+        completedTasks: completedTaskCount,
+        studySessions: studySessionCount,
+        value: activityMetric === 'sessions' ? studySessionCount
+          : activityMetric === 'subjects' ? subjectsStudied
+            : completedTaskCount,
+      };
+    });
+  }, [consistencySummary.dateTotals, consistency, dailyTasks, studySessions, activeSubjects, periodDays, today, activityMetric]);
 
   const axisTicks = useMemo(() => {
     if (!activitySeries.length) return [];
@@ -184,42 +230,52 @@ export function ConsistencyTrackerPage() {
                   Daily Study Activity (Last {periodDays} Days)
                 </h2>
                 <p className="text-xs text-ui-copy">
-                  Number of subjects studied or revised per day.
+                  {activityNames[activityMetric]} per day. Daily task completions count on their completion date.
                 </p>
               </div>
             </div>
 
-            <div className="inline-flex rounded-xl border border-ui-line bg-ui-surface p-1 text-xs shadow-pill">
-              {[7, 30, 90].map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setPeriodDays(d)}
-                  className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
-                    periodDays === d
-                      ? 'bg-ui-accent-soft text-ui-accent-ink'
-                      : 'text-ui-copy hover:text-ui-ink'
-                  }`}
-                >
-                  {d === 7 ? 'Last 7 Days' : `${d} Days`}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <select aria-label="Activity metric" value={activityMetric} onChange={(event) => setActivityMetric(event.target.value)}
+                className="surface-input bg-ui-surface px-2 py-1.5 text-xs font-semibold">
+                <option value="tasks">Tasks completed</option>
+                <option value="sessions">Study sessions</option>
+                <option value="subjects">Subjects studied</option>
+              </select>
+              <div className="inline-flex rounded-xl border border-ui-line bg-ui-surface p-1 text-xs shadow-pill" role="group" aria-label="Chart style">
+                {['area', 'line', 'bar'].map((type) => (
+                  <button key={type} type="button" aria-pressed={chartType === type} onClick={() => setChartType(type)}
+                    className={`rounded-lg px-2 py-1 font-semibold capitalize transition-colors ${chartType === type ? 'bg-ui-accent-soft text-ui-accent-ink' : 'text-ui-copy hover:text-ui-ink'}`}>
+                    {type}
+                  </button>
+                ))}
+              </div>
+              <div className="inline-flex rounded-xl border border-ui-line bg-ui-surface p-1 text-xs shadow-pill">
+                {[7, 30, 90].map((d) => (
+                  <button key={d} type="button" onClick={() => setPeriodDays(d)}
+                    className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${periodDays === d ? 'bg-ui-accent-soft text-ui-accent-ink' : 'text-ui-copy hover:text-ui-ink'}`}>
+                    {d === 7 ? 'Last 7 Days' : `${d} Days`}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
           <div className="p-4">
             <div className="h-44 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
+                {(() => {
+                  const Chart = chartType === 'line' ? LineChart : chartType === 'bar' ? BarChart : AreaChart;
+                  return <Chart
                   data={activitySeries}
                   margin={{ top: 8, right: 12, left: -20, bottom: 0 }}
                 >
-                  <defs>
+                  {chartType === 'area' && <defs>
                     <linearGradient id="consistencyArea" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="var(--accent-blue)" stopOpacity={0.28} />
                       <stop offset="95%" stopColor="var(--accent-blue)" stopOpacity={0} />
                     </linearGradient>
-                  </defs>
+                  </defs>}
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
                   <XAxis
                     dataKey="label"
@@ -244,18 +300,17 @@ export function ConsistencyTrackerPage() {
                       color: 'var(--text-primary)',
                     }}
                   />
-                  <Area
-                    type="monotone"
-                    dataKey="subjectsStudied"
-                    name="Subjects studied"
-                    stroke="var(--accent-blue)"
-                    strokeWidth={2}
-                    fill="url(#consistencyArea)"
+                  {chartType === 'area' && <Area type="monotone" dataKey="value" name={activityNames[activityMetric]}
+                    stroke="var(--accent-blue)" strokeWidth={2} fill="url(#consistencyArea)"
                     dot={{ r: periodDays <= 30 ? 2.5 : 0, fill: 'var(--bg-surface)', stroke: 'var(--accent-blue)', strokeWidth: 1.5 }}
-                    activeDot={{ r: 4, fill: 'var(--accent-blue)' }}
-                    isAnimationActive={false}
-                  />
-                </AreaChart>
+                    activeDot={{ r: 4, fill: 'var(--accent-blue)' }} isAnimationActive={false} />}
+                  {chartType === 'line' && <Line type="monotone" dataKey="value" name={activityNames[activityMetric]}
+                    stroke="var(--accent-blue)" strokeWidth={2} dot={{ r: periodDays <= 30 ? 2.5 : 0 }}
+                    activeDot={{ r: 4 }} isAnimationActive={false} />}
+                  {chartType === 'bar' && <Bar dataKey="value" name={activityNames[activityMetric]}
+                    fill="var(--accent-blue)" radius={[4, 4, 0, 0]} isAnimationActive={false} />}
+                </Chart>;
+                })()}
               </ResponsiveContainer>
             </div>
           </div>
