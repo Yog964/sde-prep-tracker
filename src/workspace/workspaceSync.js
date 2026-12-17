@@ -151,10 +151,16 @@ export function createWorkspaceCloudSync(userId, supabase) {
       setThemeSyncCallback((themeId) => adapter.saveTrackerTheme(themeId));
 
       try {
-        const [resResult, annResult, prefResult] = await Promise.all([
-          supabase.from('workspace_resources').select('data').eq('user_id', userId),
-          supabase.from('workspace_annotations').select('data').eq('user_id', userId),
-          supabase.from('workspace_preferences').select('*').eq('user_id', userId).maybeSingle(),
+        const timeout = new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('Workspace sync timed out')), 10000);
+        });
+        const [resResult, annResult, prefResult] = await Promise.race([
+          Promise.all([
+            supabase.from('workspace_resources').select('data').eq('user_id', userId),
+            supabase.from('workspace_annotations').select('data').eq('user_id', userId),
+            supabase.from('workspace_preferences').select('*').eq('user_id', userId).maybeSingle(),
+          ]),
+          timeout,
         ]);
 
         if (resResult.error) throw resResult.error;

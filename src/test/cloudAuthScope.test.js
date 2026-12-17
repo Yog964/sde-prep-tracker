@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SdePrepDatabase, createDexieStorage } from '../db/storage';
+import { SdePrepDatabase, buildInitialSeedState, createDexieStorage } from '../db/storage';
+import { createHybridCloudStorage } from '../db/supabaseStorage';
 import { createPrepStore } from '../store/usePrepStore';
 import {
   createResource,
@@ -119,5 +120,71 @@ describe('User-scoped storage & Vercel study assistant endpoint', () => {
         else process.env[k] = v;
       });
     }
+  });
+
+  it('boots immediately from local cache without waiting on slow cloud sync', async () => {
+    const uid = 'fast-boot-' + Date.now();
+    const seed = buildInitialSeedState('2026-12-17');
+    seed.subjects[0].name = 'Cached Subject Name';
+
+    const localDb = new SdePrepDatabase(`SdePrepTrackerDB_${uid}`);
+    await createDexieStorage(localDb).replaceAllData(seed);
+    await localDb.close();
+
+    const cloudSeed = buildInitialSeedState('2026-12-17');
+    cloudSeed.subjects[0].name = 'Updated In Cloud';
+
+    let releaseCloud;
+    const cloudGate = new Promise((resolve) => {
+      releaseCloud = resolve;
+    });
+
+    const mockSupabase = {
+      from: (table) => {
+        const resultForTable = () => {
+          if (table === 'tracker_settings') return { data: { settings: cloudSeed.settings }, error: null };
+          if (table === 'tracker_subjects') return { data: cloudSeed.subjects.map((s) => ({ data: s })), error: null, count: cloudSeed.subjects.length };
+          if (table === 'tracker_topics') return { data: cloudSeed.topics.slice(0, 10).map((t) => ({ data: t })), error: null, count: 10 };
+          if (table === 'tracker_weekly_plan') return { data: cloudSeed.weeklyPlan.map((w) => ({ data: w })), error: null, count: cloudSeed.weeklyPlan.length };
+          return { data: [], error: null, count: 0 };
+        };
+
+        const chain = {
+          select: () => chain,
+          eq: () => chain,
+          range: () => chain,
+          order: () => chain,
+          maybeSingle: async () => {
+            await cloudGate;
+            return resultForTable();
+          },
+          then: (resolve, reject) => cloudGate.then(resultForTable).then(resolve, reject),
+          upsert: async () => ({ error: null }),
+        };
+        return chain;
+      },
+    };
+
+    let remoteDataReceived = null;
+    const hybrid = createHybridCloudStorage(uid, mockSupabase, () => {}, {
+      onRemoteData: (data) => {
+        remoteDataReceived = data;
+      },
+    });
+
+    const startedAt = Date.now();
+    const initial = await hybrid.loadOrInitialize();
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(initial.subjects[0].name).toBe('Cached Subject Name');
+    expect(remoteDataReceived).toBeNull();
+
+    releaseCloud();
+    await vi.waitFor(() => {
+      expect(remoteDataReceived?.subjects?.[0]?.name).toBe('Updated In Cloud');
+    }, { timeout: 5000 });
+
+    hybrid.close();
   });
 });

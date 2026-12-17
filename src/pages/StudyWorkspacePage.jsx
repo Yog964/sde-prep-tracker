@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
-  Bookmark, Clock3, Columns2, FileText, Maximize2, Minimize2, NotebookPen, RotateCcw, Settings2, Sparkles, X,
+  Bookmark, Clock3, Columns2, FileText, Maximize2, Minimize2, NotebookPen, RotateCcw, Settings2, Sparkles, Target, X,
 } from 'lucide-react';
+import { useAuth } from '../auth/AuthContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useDerivedData } from '../store/useDerivedData';
 import { usePrepStore } from '../store/usePrepStore';
@@ -10,6 +11,7 @@ import WorkspaceExplorer, { OpenFileShortcuts } from '../workspace/WorkspaceExpl
 import StudyAssistant from '../workspace/StudyAssistant';
 import { WorkspaceResource } from '../workspace/WorkspaceResource';
 import { WorkspaceSidePanel, readWorkspaceLayout, saveWorkspaceLayout } from '../workspace/WorkspaceSidePanel';
+import { WorkspaceGoals } from '../workspace/WorkspaceGoals';
 import { WorkspaceNotes } from '../workspace/WorkspaceNotes';
 import { WorkspaceSettings, readWorkspacePreferences, saveWorkspacePreferences, workspaceTheme } from '../workspace/WorkspaceSettings';
 import {
@@ -123,6 +125,7 @@ function ResourceActions({ resource, subjects, resources, topics, onUpdate, onDe
 }
 
 function FocusWorkspace({ scope }) {
+  const auth = useAuth();
   const { activeSubjects, subjectsById, derivedTopics, derivedTopicsById, todayStudyMetrics } = useDerivedData();
   const updateTask = usePrepStore((store) => store.updateDailyTaskStatus);
   const [snapshot, setSnapshot] = useState(null);
@@ -180,15 +183,20 @@ function FocusWorkspace({ scope }) {
   const todayTopics = new Set(todayStudyMetrics.tasksForDate.map((task) => task.topicId).filter(Boolean));
   const scheduledTask = linkedTopic && todayStudyMetrics.tasksForDate.find((task) => task.topicId === linkedTopic.id && task.status !== 'completed');
   const openNote = split?.id !== active?.id && split?.kind === 'note' ? split : null;
-  const sideNotesOpen = session.rightTool === 'notes';
+  const rightTool = ['assistant', 'notes', 'goals'].includes(session.rightTool) ? session.rightTool : 'assistant';
+  const sideNotesOpen = rightTool === 'notes';
+  const sideGoalsOpen = rightTool === 'goals';
   const notes = resources.filter((item) => item.kind === 'note');
   const sideNotebook = notes.find((item) => item.id === session.sideNoteId);
+  const localSpaceLabel = auth?.localSpace?.folder
+    ? auth.localSpace.folder.root.name
+    : 'Browser space';
 
   useLayoutEffect(() => {
     if (!rightOpen || !focusRightHeading.current) return;
     focusRightHeading.current = false;
     workspace.current?.querySelector('#focus-right-panel [data-study-tool-heading]:not([hidden] *)')?.focus();
-  }, [rightOpen, sideNotesOpen]);
+  }, [rightOpen, rightTool]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -365,6 +373,7 @@ function FocusWorkspace({ scope }) {
             subjects={activeSubjects} topics={derivedTopics} todayTopics={todayTopics} resources={resources} byId={byId}
             subjectId={location.subjectId} parentId={location.parentId} setLocation={(subjectId, parentId) => setLocation({ subjectId, parentId })}
             activeId={active?.id} openResources={tabs} onOpen={openResource} onCloseResource={closeTab} onError={setError}
+            localSpaceLabel={localSpaceLabel}
             folderActions={currentFolder && <ResourceActions key={currentFolder.id + ':' + currentFolder.subjectId}
               resource={currentFolder} subjects={activeSubjects} resources={resources} topics={derivedTopics}
               onUpdate={updateResource} onDelete={setDeleteTarget} onError={setError} />} />}
@@ -403,27 +412,52 @@ function FocusWorkspace({ scope }) {
           )}
         </section>
 
-        <WorkspaceSidePanel side="right" label={rightOpen && sideNotesOpen ? 'Notes' : 'AI Study Assistant'} panelId="focus-right-panel"
-          open={rightOpen} width={panelLayout.right.width} onToggle={() => rightOpen ? togglePanel('right') : showRightTool('assistant')}
-          railActions={<button type="button" className="focus-panel-reopen" title="Show Notes" aria-label="Show Notes"
-            aria-controls="focus-right-panel" aria-expanded={false} onClick={() => showRightTool('notes')}>
-            <NotebookPen size={23} aria-hidden="true" />
-          </button>}
+        <WorkspaceSidePanel side="right"
+          label={rightTool === 'goals' ? 'Daily Goals' : rightTool === 'notes' ? 'Notes' : 'AI Study Assistant'}
+          reopenIcon={rightTool === 'goals' ? Target : rightTool === 'notes' ? NotebookPen : Sparkles}
+          panelId="focus-right-panel"
+          open={rightOpen} width={panelLayout.right.width} onToggle={() => rightOpen ? togglePanel('right') : showRightTool(rightTool)}
+          railActions={<>
+            {rightTool !== 'assistant' && (
+              <button type="button" className="focus-panel-reopen" title="Show AI Study Assistant" aria-label="Show AI Study Assistant"
+                aria-controls="focus-right-panel" aria-expanded={false} onClick={() => showRightTool('assistant')}>
+                <Sparkles size={21} aria-hidden="true" />
+              </button>
+            )}
+            {rightTool !== 'notes' && (
+              <button type="button" className="focus-panel-reopen" title="Show Notes" aria-label="Show Notes"
+                aria-controls="focus-right-panel" aria-expanded={false} onClick={() => showRightTool('notes')}>
+                <NotebookPen size={21} aria-hidden="true" />
+              </button>
+            )}
+            {rightTool !== 'goals' && (
+              <button type="button" className="focus-panel-reopen" title="Show Daily Goals" aria-label="Show Daily Goals"
+                aria-controls="focus-right-panel" aria-expanded={false} onClick={() => showRightTool('goals')}>
+                <Target size={21} aria-hidden="true" />
+              </button>
+            )}
+          </>}
           onResize={(width) => resizePanel('right', width)}>
           {(toggle) => (
             <section id="focus-right-panel" className="focus-panel focus-right-panel" aria-label="Right study panel" hidden={!rightOpen}>
-              <StudyAssistant key={active?.id || scope} hidden={sideNotesOpen}
+              <StudyAssistant key={active?.id || scope} hidden={rightTool !== 'assistant'}
                 switchTool={<>
+                  <button type="button" className="focus-icon" aria-label="Switch to Daily Goals" title="Switch to Daily Goals" onClick={() => showRightTool('goals')}>
+                    <Target size={16} aria-hidden="true" />
+                  </button>
                   <button type="button" className="focus-icon" aria-label="Switch to Notes" title="Switch to Notes" onClick={() => showRightTool('notes')}>
                     <NotebookPen size={16} aria-hidden="true" />
                   </button>
-                  {!sideNotesOpen && toggle}
+                  {rightTool === 'assistant' && toggle}
                 </>}
                 resource={active} notebook={openNote} subjects={subjectsById}
                 selection={selection && (selection.resourceId === active?.id || selection.resourceId === openNote?.id) ? selection : null}
                 clearSelection={() => setSelection(null)} topic={topic} />
               {rightOpen && sideNotesOpen && <WorkspaceNotes
                 switchTool={<div className="focus-icon-group">
+                  <button type="button" className="focus-icon" aria-label="Switch to Daily Goals" title="Switch to Daily Goals" onClick={() => showRightTool('goals')}>
+                    <Target size={16} aria-hidden="true" />
+                  </button>
                   <button type="button" className="focus-icon" aria-label="Switch to AI Study Assistant" title="Switch to AI Study Assistant" onClick={() => showRightTool('assistant')}>
                     <Sparkles size={16} aria-hidden="true" />
                   </button>
@@ -432,6 +466,19 @@ function FocusWorkspace({ scope }) {
                 note={sideNotebook} notes={notes} isOpenInStudy={Boolean(sideNotebook && (sideNotebook.id === active?.id || sideNotebook.id === openNote?.id))}
                 onSelect={(id) => setSession((current) => ({ ...current, sideNoteId: id }))}
                 onCreate={() => createStudyNote('sideNoteId')} onSave={saveNote} />}
+              {rightOpen && sideGoalsOpen && <WorkspaceGoals
+                hidden={!sideGoalsOpen}
+                activeSubjectId={currentSubject?.id || ''}
+                activeSubjectName={currentSubject?.name || ''}
+                switchTool={<div className="focus-icon-group">
+                  <button type="button" className="focus-icon" aria-label="Switch to AI Study Assistant" title="Switch to AI Study Assistant" onClick={() => showRightTool('assistant')}>
+                    <Sparkles size={16} aria-hidden="true" />
+                  </button>
+                  <button type="button" className="focus-icon" aria-label="Switch to Notes" title="Switch to Notes" onClick={() => showRightTool('notes')}>
+                    <NotebookPen size={16} aria-hidden="true" />
+                  </button>
+                  {toggle}
+                </div>} />}
             </section>
           )}
         </WorkspaceSidePanel>

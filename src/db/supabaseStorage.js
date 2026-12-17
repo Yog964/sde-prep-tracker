@@ -2,49 +2,91 @@ import { SdePrepDatabase, buildInitialSeedState, createDexieStorage } from './st
 
 const PAGE_SIZE = 1000;
 const CHUNK_SIZE = 500;
+const CLOUD_TIMEOUT_MS = 12000;
+
+function withTimeout(promise, ms = CLOUD_TIMEOUT_MS, label = 'Cloud request timed out') {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 async function fetchAllPaginated(supabase, table, userId, columns = '*', orderCols = []) {
-  const rows = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
+  const buildQuery = (from, to, withCount = false) => {
     let query = supabase
       .from(table)
-      .select(columns)
-      .eq('user_id', userId)
-      .range(from, from + PAGE_SIZE - 1);
+      .select(columns, withCount ? { count: 'exact' } : undefined)
+      .eq('user_id', userId);
 
     for (const col of orderCols) {
       query = query.order(col, { ascending: true });
     }
+    return query.range(from, to);
+  };
 
-    const { data, error } = await query;
-    if (error) throw error;
-    if (!data?.length) break;
-    rows.push(...data);
-    if (data.length < PAGE_SIZE) break;
+  const first = await withTimeout(buildQuery(0, PAGE_SIZE - 1, true));
+  if (first.error) throw first.error;
+  const rows = [...(first.data || [])];
+  if (rows.length < PAGE_SIZE) return rows;
+
+  const total = typeof first.count === 'number' ? first.count : 0;
+  if (total > PAGE_SIZE) {
+    const pageRequests = [];
+    for (let from = PAGE_SIZE; from < total; from += PAGE_SIZE) {
+      pageRequests.push(withTimeout(buildQuery(from, from + PAGE_SIZE - 1, false)));
+    }
+    const pages = await Promise.all(pageRequests);
+    for (const page of pages) {
+      if (page.error) throw page.error;
+      if (page.data?.length) rows.push(...page.data);
+    }
+    return rows;
+  }
+
+  for (let from = PAGE_SIZE; ; from += PAGE_SIZE) {
+    const next = await withTimeout(buildQuery(from, from + PAGE_SIZE - 1, false));
+    if (next.error) throw next.error;
+    if (!next.data?.length) break;
+    rows.push(...next.data);
+    if (next.data.length < PAGE_SIZE) break;
   }
   return rows;
 }
 
 async function upsertInChunks(supabase, table, rows, onConflict) {
   if (!rows.length) return;
+  const tasks = [];
   for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
     const chunk = rows.slice(i, i + CHUNK_SIZE);
-    const { error } = await supabase.from(table).upsert(chunk, { onConflict });
-    if (error) throw error;
+    tasks.push(
+      supabase.from(table).upsert(chunk, { onConflict }).then(({ error }) => {
+        if (error) throw error;
+      })
+    );
   }
+  await Promise.all(tasks);
 }
 
 async function deleteIdsInChunks(supabase, table, userId, idCol, ids) {
   if (!ids.length) return;
+  const tasks = [];
   for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
     const chunk = ids.slice(i, i + CHUNK_SIZE);
-    const { error } = await supabase
-      .from(table)
-      .delete()
-      .eq('user_id', userId)
-      .in(idCol, chunk);
-    if (error) throw error;
+    tasks.push(
+      supabase
+        .from(table)
+        .delete()
+        .eq('user_id', userId)
+        .in(idCol, chunk)
+        .then(({ error }) => {
+          if (error) throw error;
+        })
+    );
   }
+  await Promise.all(tasks);
 }
 
 function toSubjectRow(userId, subject) {
@@ -125,31 +167,63 @@ function flattenConsistency(userId, consistency) {
   return rows;
 }
 
+function snapshotsMatch(a, b) {
+  if (!a || !b) return false;
+  if (
+    a.subjects?.length !== b.subjects?.length ||
+    a.topics?.length !== b.topics?.length ||
+    a.weeklyPlan?.length !== b.weeklyPlan?.length ||
+    (a.dailyTasks?.length || 0) !== (b.dailyTasks?.length || 0) ||
+    (a.dailyGoals?.length || 0) !== (b.dailyGoals?.length || 0) ||
+    (a.studySessions?.length || 0) !== (b.studySessions?.length || 0)
+  ) {
+    return false;
+  }
+  try {
+    return (
+      JSON.stringify(a.settings) === JSON.stringify(b.settings) &&
+      JSON.stringify(a.consistency) === JSON.stringify(b.consistency) &&
+      JSON.stringify(a.subjects) === JSON.stringify(b.subjects) &&
+      JSON.stringify(a.topics) === JSON.stringify(b.topics) &&
+      JSON.stringify(a.weeklyPlan) === JSON.stringify(b.weeklyPlan) &&
+      JSON.stringify(a.dailyTasks || []) === JSON.stringify(b.dailyTasks || []) &&
+      JSON.stringify(a.dailyGoals || []) === JSON.stringify(b.dailyGoals || []) &&
+      JSON.stringify(a.studySessions || []) === JSON.stringify(b.studySessions || [])
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Hybrid IndexedDB + Supabase cloud storage adapter.
- * Writes locally immediately for instant responsiveness and syncs reliably to Supabase.
+ * Uses instant local-first boot when cached locally and syncs with Supabase in the background.
  */
-export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => {}) {
+export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => {}, options = {}) {
   const dbInstance = new SdePrepDatabase(`SdePrepTrackerDB_${userId}`);
   const local = createDexieStorage(dbInstance);
+  const { onRemoteData } = options;
 
   let queue = Promise.resolve();
   let dirtyPending = false;
   let activeOps = 0;
+  let localMutationSeq = 0;
 
   const emitStatus = (state, message = '') => {
     onSyncStatus({ state, message, dirty: dirtyPending, updatedAt: new Date().toISOString() });
   };
 
-  async function pushSnapshotToCloud(data) {
+  async function pushSnapshotToCloud(data, { skipDeleteCheck = false } = {}) {
     const now = new Date().toISOString();
-    const { error: settingsErr } = await supabase.from('tracker_settings').upsert(
-      {
-        user_id: userId,
-        settings: { id: 'default', ...data.settings },
-        updated_at: now,
-      },
-      { onConflict: 'user_id' }
+    const { error: settingsErr } = await withTimeout(
+      supabase.from('tracker_settings').upsert(
+        {
+          user_id: userId,
+          settings: { id: 'default', ...data.settings },
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      )
     );
     if (settingsErr) throw settingsErr;
 
@@ -171,7 +245,8 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
       upsertInChunks(supabase, 'tracker_study_sessions', sessionRows, 'user_id,id'),
     ]);
 
-    // Remove rows that no longer exist in snapshot
+    if (skipDeleteCheck) return;
+
     const [existingSubjects, existingTopics, existingTasks, existingGoals, existingSessions, existingConsistency] =
       await Promise.all([
         fetchAllPaginated(supabase, 'tracker_subjects', userId, 'id', ['id']),
@@ -267,21 +342,17 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     return queue;
   }
 
-  async function fetchCloudState() {
-    const { data: settingsRow, error: settingsErr } = await supabase
-      .from('tracker_settings')
-      .select('settings')
-      .eq('user_id', userId)
-      .maybeSingle();
+  async function fetchCloudSnapshotOnly() {
+    const { data: settingsRow, error: settingsErr } = await withTimeout(
+      supabase
+        .from('tracker_settings')
+        .select('settings')
+        .eq('user_id', userId)
+        .maybeSingle()
+    );
 
     if (settingsErr) throw settingsErr;
-
-    if (!settingsRow) {
-      const seed = buildInitialSeedState();
-      await local.replaceAllData(seed);
-      await pushSnapshotToCloud(seed);
-      return seed;
-    }
+    if (!settingsRow) return null;
 
     const [
       subjectRows,
@@ -325,7 +396,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
           String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
 
-    const cloudData = {
+    return {
       settings: settingsRow.settings || fallback.settings,
       subjects: subjects.length ? subjects : fallback.subjects,
       topics: topics.length ? topics : fallback.topics,
@@ -335,9 +406,31 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
       dailyGoals,
       studySessions,
     };
+  }
 
-    await local.replaceAllData(cloudData);
-    return cloudData;
+  async function syncInBackground(localSnapshot) {
+    emitStatus('syncing', 'Syncing with cloud…');
+    const seqAtStart = localMutationSeq;
+    try {
+      await queue;
+      const cloudData = await fetchCloudSnapshotOnly();
+      if (!cloudData) {
+        runCloudOp(() => pushSnapshotToCloud(localSnapshot, { skipDeleteCheck: true }));
+        return;
+      }
+      if (localMutationSeq === seqAtStart && !snapshotsMatch(localSnapshot, cloudData)) {
+        await local.replaceAllData(cloudData);
+        onRemoteData?.(cloudData);
+      }
+      dirtyPending = false;
+      emitStatus('synced', 'Saved to cloud');
+    } catch (err) {
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      emitStatus(
+        offline ? 'offline' : 'error',
+        offline ? 'Offline — cached locally' : err?.message || 'Using local cache'
+      );
+    }
   }
 
   return {
@@ -345,6 +438,16 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
 
     close() {
       dbInstance.close();
+    },
+
+    async hasLocalCache() {
+      try {
+        const initialized = await dbInstance.meta.get('initialized');
+        const subjectCount = await dbInstance.subjects.count();
+        return Boolean(initialized && subjectCount > 0);
+      } catch {
+        return false;
+      }
     },
 
     async syncNow() {
@@ -356,6 +459,15 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
           dirtyPending = false;
         } else {
           await queue;
+          const seqAtStart = localMutationSeq;
+          const cloudData = await fetchCloudSnapshotOnly();
+          if (cloudData && localMutationSeq === seqAtStart) {
+            const localData = await local.loadOrInitialize();
+            if (!snapshotsMatch(localData, cloudData)) {
+              await local.replaceAllData(cloudData);
+              onRemoteData?.(cloudData);
+            }
+          }
         }
         emitStatus('synced', 'Saved to cloud');
         return true;
@@ -366,12 +478,28 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async loadOrInitialize() {
+      // Fast path: boot instantaneously from user's local IndexedDB cache when present
+      if (await this.hasLocalCache()) {
+        const localData = await local.loadOrInitialize();
+        syncInBackground(localData);
+        return localData;
+      }
+
+      // First visit on this browser: check cloud once, or boot immediately on seed for brand new users
       emitStatus('syncing', 'Loading your account…');
       try {
-        const data = await fetchCloudState();
-        dirtyPending = false;
-        emitStatus('synced', 'Saved to cloud');
-        return data;
+        const cloudData = await fetchCloudSnapshotOnly();
+        if (cloudData) {
+          await local.replaceAllData(cloudData);
+          dirtyPending = false;
+          emitStatus('synced', 'Saved to cloud');
+          return cloudData;
+        }
+
+        const seed = buildInitialSeedState();
+        await local.replaceAllData(seed);
+        runCloudOp(() => pushSnapshotToCloud(seed, { skipDeleteCheck: true }));
+        return seed;
       } catch (err) {
         const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
         emitStatus(
@@ -383,11 +511,13 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async replaceAllData(data) {
+      localMutationSeq += 1;
       await local.replaceAllData(data);
       await runCloudOp(() => pushSnapshotToCloud(data));
     },
 
     async saveSettings(settings) {
+      localMutationSeq += 1;
       await local.saveSettings(settings);
       runCloudOp(async () => {
         const { error } = await supabase.from('tracker_settings').upsert(
@@ -403,6 +533,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveSubject(subject) {
+      localMutationSeq += 1;
       await local.saveSubject(subject);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -413,6 +544,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveSubjects(subjects) {
+      localMutationSeq += 1;
       await local.saveSubjects(subjects);
       if (!subjects.length) return;
       runCloudOp(() =>
@@ -426,6 +558,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async deleteSubject(subjectId) {
+      localMutationSeq += 1;
       await local.deleteSubject(subjectId);
       runCloudOp(async () => {
         const [e1, e2, e3] = await Promise.all([
@@ -440,6 +573,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveTopic(topic) {
+      localMutationSeq += 1;
       await local.saveTopic(topic);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -450,6 +584,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveTopics(topics) {
+      localMutationSeq += 1;
       await local.saveTopics(topics);
       if (!topics.length) return;
       runCloudOp(() =>
@@ -463,12 +598,14 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async deleteTopics(topicIds) {
+      localMutationSeq += 1;
       await local.deleteTopics(topicIds);
       if (!topicIds.length) return;
       runCloudOp(() => deleteIdsInChunks(supabase, 'tracker_topics', userId, 'id', topicIds));
     },
 
     async saveWeeklyPlan(weeks) {
+      localMutationSeq += 1;
       await local.saveWeeklyPlan(weeks);
       if (!weeks.length) return;
       runCloudOp(() =>
@@ -482,6 +619,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async setConsistencyDay(subjectId, date, completed) {
+      localMutationSeq += 1;
       await local.setConsistencyDay(subjectId, date, completed);
       runCloudOp(async () => {
         if (completed) {
@@ -509,6 +647,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveDailyTask(task) {
+      localMutationSeq += 1;
       await local.saveDailyTask(task);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -519,6 +658,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveDailyTasks(tasks) {
+      localMutationSeq += 1;
       await local.saveDailyTasks(tasks);
       if (!tasks.length) return;
       runCloudOp(() =>
@@ -532,12 +672,14 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async deleteDailyTasks(taskIds) {
+      localMutationSeq += 1;
       await local.deleteDailyTasks(taskIds);
       if (!taskIds.length) return;
       runCloudOp(() => deleteIdsInChunks(supabase, 'tracker_daily_tasks', userId, 'id', taskIds));
     },
 
     async saveDailyGoal(goal) {
+      localMutationSeq += 1;
       await local.saveDailyGoal(goal);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -548,6 +690,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async deleteDailyGoal(goalId) {
+      localMutationSeq += 1;
       await local.deleteDailyGoal(goalId);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -560,6 +703,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async saveStudySession(session) {
+      localMutationSeq += 1;
       await local.saveStudySession(session);
       runCloudOp(async () => {
         const { error } = await supabase
@@ -570,6 +714,7 @@ export function createHybridCloudStorage(userId, supabase, onSyncStatus = () => 
     },
 
     async deleteStudySession(sessionId) {
+      localMutationSeq += 1;
       await local.deleteStudySession(sessionId);
       runCloudOp(async () => {
         const { error } = await supabase

@@ -100,6 +100,21 @@ export function createPrepStore(initialStorage = defaultStorage) {
           toast: null,
         }),
 
+      applyRemoteSnapshot: (data) =>
+        set({
+          settings: data.settings,
+          subjects: data.subjects,
+          topics: data.topics,
+          weeklyPlan: data.weeklyPlan,
+          consistency: data.consistency,
+          dailyTasks: data.dailyTasks || [],
+          dailyGoals: data.dailyGoals || [],
+          studySessions: data.studySessions || [],
+          isLoaded: true,
+          isLoading: false,
+          error: null,
+        }),
+
 
       openTopicDrawer: (topicId, focusAssessment = false) =>
         set({ selectedTopicId: topicId, focusAssessmentInDrawer: focusAssessment }),

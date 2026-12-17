@@ -43,14 +43,16 @@ export function saveWorkspaceLayout(layout) {
   }
 }
 
-export function WorkspaceSidePanel({ side, label, panelId, open, width, onToggle, onResize, railActions, children }) {
+export function WorkspaceSidePanel({ side, label, panelId, open, width, onToggle, onResize, railActions, reopenIcon: ReopenIcon, children }) {
   const frame = useRef(null);
   const toggleButton = useRef(null);
   const restoreToggleFocus = useRef(false);
   const drag = useRef(null);
   const min = panelWidths[side].min;
   const direction = side === 'left' ? 1 : -1;
-  const Icon = side === 'left' ? (open ? PanelLeftClose : FolderOpen) : (open ? PanelRightClose : Sparkles);
+  const Icon = open
+    ? (side === 'left' ? PanelLeftClose : PanelRightClose)
+    : (ReopenIcon || (side === 'left' ? FolderOpen : Sparkles));
   const toggleLabel = (open ? 'Hide ' : 'Show ') + label;
   useLayoutEffect(() => {
     if (!restoreToggleFocus.current) return;

@@ -3,7 +3,7 @@ import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { defaultStorage, readLegacyLocalTrackerData } from '../db/storage';
 import { createHybridCloudStorage } from '../db/supabaseStorage';
 import { usePrepStore } from '../store/usePrepStore';
-import { setActiveThemeUserScope } from '../workspaceTheme';
+import { setActiveThemeUserScope, setThemeSyncCallback } from '../workspaceTheme';
 import {
   connectDeviceFolder, copyWorkspaceToDevice, getLocalSpaceStatus,
   grantDeviceFolder, scanDeviceFolderIntoWorkspace,
@@ -72,18 +72,39 @@ export function AuthProvider({ children }) {
       return;
     }
     initializedUserIdRef.current = user.id;
-    setAccountReady(false);
 
     try {
       setActiveThemeUserScope(user.id);
       const workspaceSync = createWorkspaceCloudSync(user.id, supabase);
-      await workspaceSync.hydrateFromCloud();
+      setWorkspaceUserScope(user.id, workspaceSync.adapter);
+      setThemeSyncCallback((themeId) => workspaceSync.adapter.saveTrackerTheme(themeId));
 
-      const cloudStorage = createHybridCloudStorage(user.id, supabase, setSyncStatus);
+      const cloudStorage = createHybridCloudStorage(user.id, supabase, setSyncStatus, {
+        onRemoteData: (cloudData) => {
+          usePrepStore.getState().applyRemoteSnapshot(cloudData);
+        },
+      });
       usePrepStore.getState().setStorage(cloudStorage);
-      await usePrepStore.getState().init();
 
-      await inspectLocalSpace(user.id);
+      const hasLocal = await cloudStorage.hasLocalCache();
+      if (hasLocal) {
+        // Instant boot from local IndexedDB cache; cloud sync runs concurrently in background
+        await Promise.all([
+          usePrepStore.getState().init(),
+          inspectLocalSpace(user.id),
+        ]);
+        setAccountReady(true);
+        workspaceSync.hydrateFromCloud();
+        return;
+      }
+
+      // First login on this browser: show syncing screen briefly while hydrating in parallel
+      setAccountReady(false);
+      await Promise.all([
+        usePrepStore.getState().init(),
+        workspaceSync.hydrateFromCloud(),
+        inspectLocalSpace(user.id),
+      ]);
     } finally {
       setAccountReady(true);
     }
