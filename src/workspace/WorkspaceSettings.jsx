@@ -70,10 +70,11 @@ export function workspaceTheme(themeId) {
   };
 }
 
-export function WorkspaceSettings({ open, onClose, preferences, onChange, subjects, fileLayoutKey, onDeviceIssue }) {
+export function WorkspaceSettings({ open, onClose, preferences, onChange, subjects, fileLayoutKey, onDeviceIssue, onFolderChange }) {
   const dialog = useRef(null);
   const [folder, setFolder] = useState(null);
   const [permission, setPermission] = useState('');
+  const [folderScanned, setFolderScanned] = useState(false);
   const [status, setStatus] = useState('');
   const [working, setWorking] = useState(false);
   const [minutes, setMinutes] = useState(preferences.minutes);
@@ -94,9 +95,18 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
       setFolder(saved);
       const access = await queryDeviceFolder(saved);
       if (active) setPermission(access);
+      if (access === 'granted') {
+        await scanDeviceFolderIntoWorkspace(saved, subjects);
+        if (active) {
+          setFolderScanned(true);
+          await onFolderChange?.();
+        }
+      } else if (active) {
+        setFolderScanned(false);
+      }
     }).catch(() => { if (active) setStatus('Could not load the connected folder.'); });
     return () => { active = false; };
-  }, [supported]);
+  }, [supported, subjects, onFolderChange]);
 
   const sync = useCallback(async (target, verify = false) => {
     const access = await queryDeviceFolder(target);
@@ -113,12 +123,12 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
   }, [subjects, onDeviceIssue]);
 
   useEffect(() => {
-    if (!folder || fileLayoutKey === null) return;
+    if (!folder || !folderScanned || fileLayoutKey === null || working) return;
     const timer = setTimeout(() => {
       sync(folder).catch(() => onDeviceIssue('Could not copy files to the connected device folder.'));
     }, 350);
     return () => clearTimeout(timer);
-  }, [folder, fileLayoutKey, onDeviceIssue, sync]);
+  }, [folder, folderScanned, fileLayoutKey, working, onDeviceIssue, sync]);
 
   async function handleDevice(action) {
     setWorking(true);
@@ -127,20 +137,23 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
       if (action === 'choose') {
         const selected = await connectDeviceFolder();
         setFolder(selected);
+        setFolderScanned(false);
         const uid = getWorkspaceUserId();
         if (uid) localStorage.setItem(`sde-local-space-choice:${uid}`, 'folder');
         getWorkspaceSyncAdapter()?.saveLocalFolderHint?.(selected.root?.name || 'SDE Prep Workspace');
         const scanned = await scanDeviceFolderIntoWorkspace(selected, subjects);
+        setFolderScanned(true);
+        await onFolderChange?.();
         await sync(selected, true);
-        if (scanned.imported || scanned.linked) {
-          setStatus(`Connected folder (${scanned.imported} imported, ${scanned.linked} linked from disk).`);
-        }
+        setStatus(`Connected folder. ${scanned.imported} imported, ${scanned.linked} linked${scanned.truncated ? ', scan stopped at 500 entries' : `, ${scanned.missing} unavailable items hidden`}.`);
       } else if (action === 'disconnect') {
         await disconnectDeviceFolder();
         const uid = getWorkspaceUserId();
         if (uid) localStorage.setItem(`sde-local-space-choice:${uid}`, 'browser');
         setFolder(null);
         setPermission('');
+        setFolderScanned(false);
+        await onFolderChange?.();
       } else if (action === 'scan') {
         const access = permission === 'granted' ? permission : await grantDeviceFolder(folder);
         setPermission(access);
@@ -149,9 +162,9 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
           return;
         }
         const scanned = await scanDeviceFolderIntoWorkspace(folder, subjects);
-        setStatus(scanned.imported || scanned.linked
-          ? `Found ${scanned.imported} new and ${scanned.linked} linked file(s) in your local folder.`
-          : 'No new files found in your local folder.');
+        setFolderScanned(true);
+        await onFolderChange?.();
+        setStatus(`Folder scan complete. ${scanned.imported} imported, ${scanned.linked} linked${scanned.truncated ? ', scan stopped at 500 entries so unmatched items were kept' : `, ${scanned.missing} unavailable items hidden`}.`);
       } else {
         if (action === 'grant') {
           const access = await grantDeviceFolder(folder);
@@ -161,6 +174,8 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
             return;
           }
           await scanDeviceFolderIntoWorkspace(folder, subjects);
+          setFolderScanned(true);
+          await onFolderChange?.();
         }
         await sync(folder, true);
       }
@@ -180,7 +195,7 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
       <div className="focus-settings-content">
         <section>
           <h3>Device folder</h3>
-          <p>Connect a folder to copy uploaded files into subject folders and the subfolders you create.</p>
+          <p>Connect a folder to keep its files in sync with the workspace. Only files and folders found there appear while it is selected.</p>
           {folder && <p className="focus-device-path"><FolderOpen size={15} aria-hidden="true" /> {folder.root.name} / {folder.managed.name}</p>}
           {supported ? (
             <div className="focus-settings-actions">
@@ -199,7 +214,7 @@ export function WorkspaceSettings({ open, onClose, preferences, onChange, subjec
             </div>
           ) : <p>Folder access requires a supported browser such as desktop Chrome or Edge.</p>}
           {(working || status) && <p role="status">{working ? 'Working with your device folder…' : status}</p>}
-          {folder && <p>Existing device copies stay in place if you rename, move, or delete a resource in Focus Mode.</p>}
+          {folder && <p>After changing files in Windows File Explorer, use <b>Scan folder</b> to refresh this list. Missing items are hidden and can reappear if restored.</p>}
         </section>
         <form onSubmit={(event) => {
           event.preventDefault();

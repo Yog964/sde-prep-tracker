@@ -44,7 +44,7 @@ export const RESOURCE_ACCEPT = 'application/pdf,image/png,image/jpeg,image/webp,
 export function watchWorkspace(onNext, onError) {
   const db = workspaceDb;
   return liveQuery(() => Promise.all([
-    db.resources.toArray(), db.annotations.toArray(),
+    db.resources.toArray(), db.annotations.toArray(), db.deviceCopies.toArray(),
   ])).subscribe({ next: onNext, error: onError });
 }
 
@@ -147,7 +147,7 @@ export async function moveWorkspaceResource(id, subjectId, parentId) {
 export async function deleteWorkspaceResource(id) {
   let removedAnnotationIds = [];
   let deleted = false;
-  await workspaceDb.transaction('rw', workspaceDb.resources, workspaceDb.blobs, workspaceDb.annotations, async () => {
+  await workspaceDb.transaction('rw', workspaceDb.resources, workspaceDb.blobs, workspaceDb.annotations, workspaceDb.deviceCopies, async () => {
     const resource = await workspaceDb.resources.get(id);
     if (!resource) return;
     if (await workspaceDb.resources.where('[subjectId+parentId]').equals([resource.subjectId, id]).count()) {
@@ -157,6 +157,7 @@ export async function deleteWorkspaceResource(id) {
     removedAnnotationIds = existingAnnotations.map((a) => a.id);
     await workspaceDb.annotations.where('resourceId').equals(id).delete();
     await workspaceDb.blobs.delete(id);
+    await workspaceDb.deviceCopies.toCollection().filter((copy) => copy.resourceId === id).delete();
     await workspaceDb.resources.delete(id);
     deleted = true;
   });

@@ -55,6 +55,15 @@ export function AuthProvider({ children }) {
     return { ...status, choice, needsPrompt };
   }, []);
 
+  useEffect(() => {
+    if (isSupabaseConfigured) return;
+    let active = true;
+    getLocalSpaceStatus().then((status) => {
+      if (active) setLocalSpace({ ...status, choice: status.folder ? 'folder' : 'browser', needsPrompt: false });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
   const hydrateAccount = useCallback(async (nextSession) => {
     const user = nextSession?.user;
     if (!user) {
@@ -225,8 +234,11 @@ export function AuthProvider({ children }) {
   }, [session?.user?.id]);
 
   const refreshLocalSpace = useCallback(async () => {
-    if (!session?.user?.id) return null;
-    return inspectLocalSpace(session.user.id);
+    if (session?.user?.id) return inspectLocalSpace(session.user.id);
+    const status = await getLocalSpaceStatus();
+    const next = { ...status, choice: status.folder ? 'folder' : 'browser', needsPrompt: false };
+    setLocalSpace(next);
+    return next;
   }, [inspectLocalSpace, session?.user?.id]);
 
   const importLegacyLocalProgress = useCallback(async () => {

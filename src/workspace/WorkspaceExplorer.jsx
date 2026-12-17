@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bookmark, ChevronLeft, Cloud, FileText, Folder, FolderPlus, History, Link2, NotebookPen, Search, Settings2, Upload, X,
+  Bookmark, ChevronLeft, Cloud, FileText, Folder, FolderPlus, History, Link2, NotebookPen, Search, Settings2, Trash2, Upload, X,
 } from 'lucide-react';
 import { addWorkspaceResource, createResource, parseResourceLink, saveWorkspaceFiles, moveWorkspaceResource, RESOURCE_ACCEPT } from './storage';
 
@@ -53,7 +53,7 @@ export function OpenFileShortcuts({ resources, activeId, onOpen }) {
 
 export default function WorkspaceExplorer({
   hidden, panelToggle, onSettings, subjects, topics, todayTopics, resources, byId, subjectId, parentId,
-  setLocation, activeId, openResources, onOpen, onCloseResource, onError, folderActions, localSpaceLabel = '',
+  setLocation, activeId, openResources, onOpen, onCloseResource, onError, onDeleteResource, folderActions, localSpaceLabel = '',
 }) {
   const upload = useRef(null);
   const openFileList = useRef(null);
@@ -312,28 +312,33 @@ export default function WorkspaceExplorer({
               ? (subjectsById.get(item.subjectId)?.name || 'General')
               : '';
             return (
-              <button type="button" key={item.id} className="focus-file-row" title={item.name}
-                aria-current={activeId === item.id ? 'true' : undefined}
-                data-dropping={dragTarget === item.id}
-                draggable
-                onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData(dragType, item.id); }}
-                onDragEnd={() => setDragTarget('')}
-                onDragOver={item.kind === 'folder' && view === 'library' ? (event) => dragOver(event, item.id) : undefined}
-                onDrop={item.kind === 'folder' && view === 'library' ? (event) => drop(event, item.id) : undefined}
-                onClick={() => {
-                  if (item.kind === 'folder') {
-                    setSearchQuery('');
-                    navigate(item.subjectId, item.id);
-                  } else {
-                    onOpen(item);
-                  }
-                }}
-              >
-                <Icon size={15} aria-hidden="true" />
-                <span>{item.name}</span>
-                {itemSubjectLabel && <em className="focus-file-meta">{itemSubjectLabel}</em>}
-                {item.bookmarked && <Bookmark size={12} fill="currentColor" aria-hidden="true" />}
-              </button>
+              <div key={item.id} className="focus-file-entry">
+                <button type="button" className="focus-file-row" title={item.name}
+                  aria-current={activeId === item.id ? 'true' : undefined}
+                  data-dropping={dragTarget === item.id}
+                  draggable
+                  onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData(dragType, item.id); }}
+                  onDragEnd={() => setDragTarget('')}
+                  onDragOver={item.kind === 'folder' && view === 'library' ? (event) => dragOver(event, item.id) : undefined}
+                  onDrop={item.kind === 'folder' && view === 'library' ? (event) => drop(event, item.id) : undefined}
+                  onClick={() => {
+                    if (item.kind === 'folder') {
+                      setSearchQuery('');
+                      navigate(item.subjectId, item.id);
+                    } else {
+                      onOpen(item);
+                    }
+                  }}
+                >
+                  <Icon size={15} aria-hidden="true" />
+                  <span>{item.name}</span>
+                  {itemSubjectLabel && <em className="focus-file-meta">{itemSubjectLabel}</em>}
+                  {item.bookmarked && <Bookmark size={12} fill="currentColor" aria-hidden="true" />}
+                </button>
+                {item.kind === 'file' && <button type="button" className="focus-icon focus-file-delete"
+                  aria-label={'Delete ' + item.name} title={'Delete ' + item.name}
+                  onClick={() => onDeleteResource?.(item)}><Trash2 size={14} aria-hidden="true" /></button>}
+              </div>
             );
           })}
         </div>

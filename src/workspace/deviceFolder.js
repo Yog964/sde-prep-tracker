@@ -39,6 +39,26 @@ export async function disconnectDeviceFolder() {
   await workspaceDb.deviceSettings.delete(settingsId);
 }
 
+export async function deleteWorkspaceFileFromDevice(folder, resource) {
+  if (!folder?.managed || resource?.kind !== 'file') return false;
+  const current = await activeDeviceFolder();
+  if (!current || current.connectionId !== folder.connectionId) return false;
+  const key = [folder.connectionId, resource.id];
+  const recorded = await workspaceDb.deviceCopies.get(key);
+  if (!recorded || recorded.present === false || !recorded.fileName) return false;
+  let permission = await folder.managed.queryPermission(writeAccess);
+  if (permission !== 'granted') permission = await folder.managed.requestPermission(writeAccess);
+  if (permission !== 'granted') throw new Error('Folder write access is needed to delete this file.');
+  try {
+    const directory = await findDirectory(folder.managed, JSON.parse(recorded.path || '[]'));
+    await directory.removeEntry(recorded.fileName);
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
+  }
+  await workspaceDb.deviceCopies.delete(key);
+  return true;
+}
+
 export const queryDeviceFolder = (folder) => folder.managed.queryPermission(writeAccess);
 export const grantDeviceFolder = (folder) => folder.managed.requestPermission(writeAccess);
 
@@ -130,6 +150,7 @@ export async function readWorkspaceFileFromDevice(resource, subjects) {
 
   const key = [folder.connectionId, resource.id];
   const recorded = await workspaceDb.deviceCopies.get(key);
+  if (recorded?.present === false) return null;
   if (recorded?.path && recorded?.fileName) {
     try {
       const dir = await findDirectory(folder.managed, JSON.parse(recorded.path));
@@ -214,6 +235,8 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
 
   const createdResources = [];
   const createdCopies = [];
+  const seenResourceIds = new Set();
+  const knownResources = new Map(existingResources.map((item) => [item.id, item]));
   let imported = 0;
   let linked = 0;
   let visitedCount = 0;
@@ -239,18 +262,32 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
           });
           folderLookup.set(key, folderResource);
           createdResources.push(folderResource);
+          knownResources.set(folderResource.id, folderResource);
         }
+        seenResourceIds.add(folderResource.id);
+        createdCopies.push({
+          connectionId: folder.connectionId,
+          resourceId: folderResource.id,
+          path: JSON.stringify([...relativePath, entryName]),
+          sourceName: folderResource.name,
+          fileName: '',
+          kind: 'folder',
+          present: true,
+        });
         await walk(handle, subjectId, folderResource.id, [...relativePath, entryName], depth + 1);
       } else if (handle.kind === 'file' && SUPPORTED_IMPORT_EXT.test(entryName)) {
         const pathKey = JSON.stringify(relativePath);
         const existing = fileLookup.get(`${subjectId}::${parentId}::${entryName.toLowerCase()}`);
         if (existing) {
+          seenResourceIds.add(existing.id);
           createdCopies.push({
             connectionId: folder.connectionId,
             resourceId: existing.id,
             path: pathKey,
             sourceName: existing.name,
             fileName: entryName,
+            kind: 'file',
+            present: true,
           });
           linked += 1;
           continue;
@@ -269,12 +306,16 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
           });
           fileLookup.set(`${subjectId}::${parentId}::${entryName.toLowerCase()}`, fileResource);
           createdResources.push(fileResource);
+          knownResources.set(fileResource.id, fileResource);
+          seenResourceIds.add(fileResource.id);
           createdCopies.push({
             connectionId: folder.connectionId,
             resourceId: fileResource.id,
             path: pathKey,
             sourceName: fileResource.name,
             fileName: entryName,
+            kind: 'file',
+            present: true,
           });
           imported += 1;
         } catch {
@@ -299,7 +340,18 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
           folderResource = createResource({ kind: 'folder', name: topName, subjectId: '', parentId: '' });
           folderLookup.set(key, folderResource);
           createdResources.push(folderResource);
+          knownResources.set(folderResource.id, folderResource);
         }
+        seenResourceIds.add(folderResource.id);
+        createdCopies.push({
+          connectionId: folder.connectionId,
+          resourceId: folderResource.id,
+          path: JSON.stringify([topName]),
+          sourceName: folderResource.name,
+          fileName: '',
+          kind: 'folder',
+          present: true,
+        });
         await walk(topHandle, '', folderResource.id, [topName], 2);
       }
     } else if (topHandle.kind === 'file' && SUPPORTED_IMPORT_EXT.test(topName)) {
@@ -318,19 +370,54 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
               topicId: '',
             });
             createdResources.push(fileResource);
+            knownResources.set(fileResource.id, fileResource);
+            seenResourceIds.add(fileResource.id);
             createdCopies.push({
               connectionId: folder.connectionId,
               resourceId: fileResource.id,
               path: JSON.stringify([]),
               sourceName: fileResource.name,
               fileName: topName,
+              kind: 'file',
+              present: true,
             });
             imported += 1;
           }
         } catch {
           // Ignore unreadable root file.
         }
+      } else {
+        seenResourceIds.add(existing.id);
+        createdCopies.push({
+          connectionId: folder.connectionId,
+          resourceId: existing.id,
+          path: JSON.stringify([]),
+          sourceName: existing.name,
+          fileName: topName,
+          kind: 'file',
+          present: true,
+        });
       }
+    }
+  }
+
+  // A successfully scanned selected folder is the source of truth for file and folder visibility.
+  // Keep absent resources in browser storage so restoring a file can restore its tabs and annotations.
+  const truncated = visitedCount >= MAX_ENTRIES;
+  let missing = 0;
+  if (!truncated) {
+    for (const resource of knownResources.values()) {
+      if ((resource.kind !== 'file' && resource.kind !== 'folder') || seenResourceIds.has(resource.id)) continue;
+      missing += 1;
+      createdCopies.push({
+        connectionId: folder.connectionId,
+        resourceId: resource.id,
+        path: '',
+        sourceName: resource.name,
+        fileName: '',
+        kind: resource.kind,
+        present: false,
+      });
     }
   }
 
@@ -344,7 +431,7 @@ export async function scanDeviceFolderIntoWorkspace(folder, subjects) {
     }
   }
 
-  return { imported, linked };
+  return { imported, linked, missing, truncated };
 }
 
 export async function copyWorkspaceToDevice(folder, subjects, { verify = false } = {}) {
@@ -361,12 +448,17 @@ export async function copyWorkspaceToDevice(folder, subjects, { verify = false }
       const key = [folder.connectionId, resource.id];
       try {
         let previous;
+        previous = await workspaceDb.deviceCopies.get(key);
+        if (previous?.present === false) continue;
         if (resource.kind === 'file') {
-          previous = await workspaceDb.deviceCopies.get(key);
           if (!verify && previous?.path === pathKey && previous.sourceName === resource.name) continue;
         }
         if (!directories.has(pathKey)) directories.set(pathKey, await getDirectory(folder.managed, path));
-        if (resource.kind === 'folder') continue;
+        if (resource.kind === 'folder') {
+          await workspaceDb.deviceCopies.put({ connectionId: folder.connectionId, resourceId: resource.id, path: pathKey,
+            sourceName: resource.name, fileName: '', kind: 'folder', present: true });
+          continue;
+        }
         const directory = directories.get(pathKey);
         if (previous?.path === pathKey && previous.sourceName === resource.name) {
           try {
@@ -389,6 +481,8 @@ export async function copyWorkspaceToDevice(folder, subjects, { verify = false }
                 path: pathKey,
                 sourceName: resource.name,
                 fileName: candidateName,
+                kind: 'file',
+                present: true,
               });
               foundExisting = true;
               break;
@@ -412,7 +506,7 @@ export async function copyWorkspaceToDevice(folder, subjects, { verify = false }
           await output.abort().catch(() => {});
           throw error;
         }
-        await workspaceDb.deviceCopies.put({ connectionId: folder.connectionId, resourceId: resource.id, path: pathKey, sourceName: resource.name, fileName });
+        await workspaceDb.deviceCopies.put({ connectionId: folder.connectionId, resourceId: resource.id, path: pathKey, sourceName: resource.name, fileName, kind: 'file', present: true });
         copied++;
       } catch {
         failed++;

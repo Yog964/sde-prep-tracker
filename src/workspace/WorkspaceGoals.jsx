@@ -462,12 +462,12 @@ export function WorkspaceGoals({ hidden, switchTool, activeSubjectId = '', activ
                               <span>Mastery level</span>
                               <select
                                 aria-label={`Learning level for ${topic.name}`}
-                                className="surface-input px-1.5 py-0.5 text-[11px]"
+                                className="surface-input min-w-[94px] px-1.5 py-0.5 text-[11px]"
                                 value={topic.learningLevel || 'Unassessed'}
                                 onChange={(event) => updateTopic(topic.id, { learningLevel: event.target.value })}
                               >
                                 {LEARNING_LEVEL_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                  <option key={opt.value} value={opt.value}>{opt.value}</option>
                                 ))}
                               </select>
                             </label>

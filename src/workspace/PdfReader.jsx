@@ -9,26 +9,118 @@ GlobalWorkerOptions.workerSrc = workerUrl;
 
 const assets = new URL(import.meta.env.BASE_URL + 'pdfjs/', window.location.origin).href;
 
+function PdfPage({ pdf, pageNumber, dimensions, availableWidth, zoom, stage, annotations, resourceId, onSelection, pageRef }) {
+  const [nearViewport, setNearViewport] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const sheet = useRef(null);
+  const canvas = useRef(null);
+  const layer = useRef(null);
+  const scale = Math.min(availableWidth / dimensions.width, 1.5) * zoom;
+  const pageWidth = dimensions.width * scale;
+  const pageHeight = dimensions.height * scale;
+
+  useEffect(() => {
+    if (!stage) {
+      setNearViewport(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      setNearViewport(entry.isIntersecting);
+    }, { root: stage, rootMargin: '1200px 0px' });
+    if (sheet.current) observer.observe(sheet.current);
+    return () => observer.disconnect();
+  }, [stage]);
+
+  useEffect(() => {
+    if (!pdf || !nearViewport || !sheet.current || !canvas.current || !layer.current) return undefined;
+    let active = true;
+    let renderTask;
+    let textLayer;
+    setPageError('');
+    pdf.getPage(pageNumber).then(async (pdfPage) => {
+      if (!active) return;
+      const viewport = pdfPage.getViewport({ scale });
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(12_000_000 / (viewport.width * viewport.height)));
+      const pageCanvas = canvas.current;
+      const textContainer = layer.current;
+      pageCanvas.width = Math.ceil(viewport.width * pixelRatio);
+      pageCanvas.height = Math.ceil(viewport.height * pixelRatio);
+      pageCanvas.style.width = viewport.width + 'px';
+      pageCanvas.style.height = viewport.height + 'px';
+      sheet.current.style.setProperty('--total-scale-factor', viewport.scale);
+      renderTask = pdfPage.render({
+        canvas: pageCanvas, viewport, transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
+      });
+      textContainer.replaceChildren();
+      textLayer = new TextLayer({ textContentSource: pdfPage.streamTextContent(), container: textContainer, viewport });
+      await Promise.all([renderTask.promise, textLayer.render()]);
+    }).catch((error) => {
+      if (active && error?.name !== 'RenderingCancelledException') setPageError('This page could not be rendered.');
+    });
+    return () => {
+      active = false;
+      renderTask?.cancel();
+      textLayer?.cancel();
+      if (canvas.current) { canvas.current.width = 0; canvas.current.height = 0; }
+      layer.current?.replaceChildren();
+    };
+  }, [pdf, pageNumber, nearViewport, scale]);
+
+  function captureSelection() {
+    const selected = window.getSelection();
+    if (!selected || selected.isCollapsed || !selected.rangeCount || !layer.current
+      || !layer.current.contains(selected.anchorNode) || !layer.current.contains(selected.focusNode)) return;
+    const bounds = sheet.current.getBoundingClientRect();
+    const fractions = (rect) => {
+      const left = Math.max(rect.left, bounds.left);
+      const top = Math.max(rect.top, bounds.top);
+      const right = Math.min(rect.right, bounds.right);
+      const bottom = Math.min(rect.bottom, bounds.bottom);
+      if (right <= left || bottom <= top) return null;
+      return { x: (left - bounds.left) / bounds.width, y: (top - bounds.top) / bounds.height,
+        width: (right - left) / bounds.width, height: (bottom - top) / bounds.height };
+    };
+    const text = selected.toString().trim().slice(0, 5000);
+    if (text) onSelection({ text, page: pageNumber, rects: [...selected.getRangeAt(0).getClientRects()].map(fractions).filter(Boolean).slice(0, 120) });
+  }
+
+  return (
+    <div ref={(element) => { sheet.current = element; pageRef?.(element); }} className="focus-pdf-sheet" data-pdf-page={pageNumber}
+      style={{ width: pageWidth, height: pageHeight, '--total-scale-factor': scale }}>
+      <canvas ref={canvas} aria-label={'PDF page ' + pageNumber} />
+      <div className="focus-pdf-highlights" aria-hidden="true">
+        {annotations.flatMap((item) => item.rects.map((rect, index) => (
+          <mark key={item.id + ':' + index} style={{
+            left: rect.x * 100 + '%', top: rect.y * 100 + '%', width: rect.width * 100 + '%', height: rect.height * 100 + '%',
+          }} />
+        )))}
+      </div>
+      <div ref={layer} className="textLayer" onPointerUp={captureSelection} onKeyUp={captureSelection} />
+      {pageError && <p className="focus-pdf-page-error" role="alert">{pageError}</p>}
+    </div>
+  );
+}
+
 export default function PdfReader({
   blob, fileError, resourceId, page, onPage, annotations, onAnnotate, onRemoveAnnotation, onSelection,
   toolbarHost, resourceTools, resourceSettings,
 }) {
   const [pdf, setPdf] = useState(null);
   const [error, setError] = useState('');
-  const [pageError, setPageError] = useState('');
+  const [pageDimensions, setPageDimensions] = useState([]);
   const [zoom, setZoom] = useState(1);
   const [width, setWidth] = useState(650);
-  const [size, setSize] = useState(null);
-  const [ready, setReady] = useState(false);
   const [selection, setSelection] = useState(null);
   const [commentOpen, setCommentOpen] = useState(false);
   const [comment, setComment] = useState('');
   const [pageDraft, setPageDraft] = useState(null);
   const [showAnnotations, setShowAnnotations] = useState(false);
   const stage = useRef(null);
-  const sheet = useRef(null);
-  const canvas = useRef(null);
-  const layer = useRef(null);
+  const pageElements = useRef([]);
+  const initialPagePositioned = useRef(false);
+  const ratios = useRef(new Map());
+  const pageCallback = useRef(onPage);
+  pageCallback.current = onPage;
   const currentPage = pdf ? Math.max(1, Math.min(page || 1, pdf.numPages)) : 1;
 
   useEffect(() => {
@@ -43,6 +135,10 @@ export default function PdfReader({
     if (!blob) return;
     let current = true;
     let loading;
+    setPdf(null);
+    setPageDimensions([]);
+    setError('');
+    initialPagePositioned.current = false;
     blob.arrayBuffer().then((buffer) => {
       if (!current) return;
       loading = getDocument({
@@ -66,70 +162,60 @@ export default function PdfReader({
   useEffect(() => {
     if (!pdf) return;
     let current = true;
-    let renderTask;
-    let textLayer;
-    const pageCanvas = canvas.current;
-    const textContainer = layer.current;
-    setReady(false);
-    setPageError('');
-    pdf.getPage(currentPage).then(async (pdfPage) => {
-      if (!current) return;
-      const original = pdfPage.getViewport({ scale: 1 });
-      const viewport = pdfPage.getViewport({ scale: Math.min(width / original.width, 1.5) * zoom });
-      const pixelRatio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(12_000_000 / (viewport.width * viewport.height)));
-      pageCanvas.width = Math.ceil(viewport.width * pixelRatio);
-      pageCanvas.height = Math.ceil(viewport.height * pixelRatio);
-      pageCanvas.style.width = viewport.width + 'px';
-      pageCanvas.style.height = viewport.height + 'px';
-      setSize({ width: viewport.width, height: viewport.height, scale: viewport.scale });
-      renderTask = pdfPage.render({
-        canvas: pageCanvas, viewport, transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
-      });
-      textContainer.replaceChildren();
-      textLayer = new TextLayer({ textContentSource: pdfPage.streamTextContent(), container: textContainer, viewport });
-      await Promise.all([renderTask.promise, textLayer.render()]);
-      if (current) setReady(true);
-    }).catch(() => { if (current) setPageError('This page could not be rendered.'); });
-    return () => {
-      current = false;
-      renderTask?.cancel();
-      textLayer?.cancel();
-    };
-  }, [pdf, currentPage, width, zoom]);
+    setPageDimensions([]);
+    Promise.all(Array.from({ length: pdf.numPages }, (_, index) => pdf.getPage(index + 1)
+      .then((pdfPage) => {
+        const viewport = pdfPage.getViewport({ scale: 1 });
+        return { width: viewport.width, height: viewport.height };
+      })))
+      .then((dimensions) => { if (current) setPageDimensions(dimensions); })
+      .catch(() => { if (current) setError('This PDF could not be opened.'); });
+    return () => { current = false; };
+  }, [pdf]);
+
+  useEffect(() => {
+    const element = stage.current;
+    if (!element || !pageDimensions.length) return undefined;
+    ratios.current.clear();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const number = Number(entry.target.dataset.pdfPage);
+        if (entry.isIntersecting) ratios.current.set(number, entry.intersectionRatio);
+        else ratios.current.delete(number);
+      }
+      const mostVisible = [...ratios.current.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      if (mostVisible && mostVisible !== currentPage) pageCallback.current(mostVisible);
+    }, { root: element, threshold: [0, 0.15, 0.35, 0.6, 0.85] });
+    pageElements.current.forEach((pageElement) => pageElement && observer.observe(pageElement));
+    return () => observer.disconnect();
+  }, [pageDimensions.length, currentPage]);
+
+  useEffect(() => {
+    if (!pageDimensions.length || initialPagePositioned.current) return;
+    initialPagePositioned.current = true;
+    requestAnimationFrame(() => scrollToPage(currentPage, 'auto'));
+  }, [pageDimensions.length]);
+
+  function scrollToPage(number, behavior = 'smooth') {
+    const element = pageElements.current[number - 1];
+    if (!stage.current || !element) return;
+    const containerBounds = stage.current.getBoundingClientRect();
+    const pageBounds = element.getBoundingClientRect();
+    stage.current.scrollTo({ top: stage.current.scrollTop + pageBounds.top - containerBounds.top - 10, behavior });
+  }
 
   function changePage(number) {
-    if (!pdf || !Number.isInteger(number) || number === currentPage || number < 1 || number > pdf.numPages) return;
+    if (!pdf || !Number.isInteger(number) || number < 1 || number > pdf.numPages) return;
     setSelection(null);
     setCommentOpen(false);
     onSelection(null);
     window.getSelection()?.removeAllRanges();
     onPage(number);
-    stage.current.scrollTop = 0;
-  }
-
-  function captureSelection() {
-    const selected = window.getSelection();
-    if (!ready || !selected || selected.isCollapsed || !selected.rangeCount) return;
-    if (!layer.current.contains(selected.anchorNode) || !layer.current.contains(selected.focusNode)) return;
-    const bounds = sheet.current.getBoundingClientRect();
-    const fractions = (rect) => {
-      const left = Math.max(rect.left, bounds.left);
-      const top = Math.max(rect.top, bounds.top);
-      const right = Math.min(rect.right, bounds.right);
-      const bottom = Math.min(rect.bottom, bounds.bottom);
-      if (right <= left || bottom <= top) return null;
-      return { x: (left - bounds.left) / bounds.width, y: (top - bounds.top) / bounds.height,
-        width: (right - left) / bounds.width, height: (bottom - top) / bounds.height };
-    };
-    const text = selected.toString().trim().slice(0, 5000);
-    if (!text) return;
-    const next = { text, rects: [...selected.getRangeAt(0).getClientRects()].map(fractions).filter(Boolean).slice(0, 120) };
-    setSelection(next);
-    onSelection({ text, resourceId, page: currentPage });
+    scrollToPage(number);
   }
 
   function saveAnnotation(note = '') {
-    onAnnotate({ page: currentPage, text: selection?.text || '', rects: selection?.rects || [], note });
+    onAnnotate({ page: selection?.page || currentPage, text: selection?.text || '', rects: selection?.rects || [], note });
     setComment('');
     setCommentOpen(false);
     setShowAnnotations(true);
@@ -196,20 +282,20 @@ export default function PdfReader({
         </div>
       )}
       <div className="focus-pdf-stage" ref={stage}>
-        {(fileError || error || pageError || !pdf) && (
-          <p className="focus-viewer-status" role={fileError || error || pageError ? 'alert' : 'status'}>{fileError || error || pageError || 'Opening PDF…'}</p>
+        {(fileError || error || !pdf || (pdf && !pageDimensions.length)) && (
+          <p className="focus-viewer-status" role={fileError || error ? 'alert' : 'status'}>{fileError || error || 'Opening PDF…'}</p>
         )}
-        <div ref={sheet} className="focus-pdf-sheet" style={size ? { width: size.width, height: size.height, '--total-scale-factor': size.scale } : { display: 'none' }}>
-          <canvas ref={canvas} aria-label={'PDF page ' + currentPage} />
-          <div className="focus-pdf-highlights" aria-hidden="true">
-            {pageAnnotations.flatMap((item) => item.rects.map((rect, index) => (
-              <mark key={item.id + ':' + index} style={{
-                left: rect.x * 100 + '%', top: rect.y * 100 + '%', width: rect.width * 100 + '%', height: rect.height * 100 + '%',
-              }} />
-            )))}
-          </div>
-          <div ref={layer} className="textLayer" onPointerUp={captureSelection} onKeyUp={captureSelection} />
-        </div>
+        {pdf && pageDimensions.map((dimensions, index) => {
+          const number = index + 1;
+          return <PdfPage key={number} pdf={pdf} pageNumber={number} dimensions={dimensions}
+            availableWidth={width} zoom={zoom} stage={stage.current} resourceId={resourceId}
+            pageRef={(element) => { pageElements.current[index] = element; }}
+            annotations={annotations.filter((item) => item.page === number)}
+            onSelection={(next) => {
+              setSelection(next);
+              onSelection({ text: next.text, resourceId, page: number });
+            }} />;
+        })}
       </div>
     </div>
   );

@@ -19,6 +19,7 @@ import {
   moveWorkspaceResource, readWorkspaceSession, removeWorkspaceAnnotation, saveWorkspaceSession,
   updateWorkspaceResource, watchWorkspace, workspaceFileType,
 } from '../workspace/storage';
+import { deleteWorkspaceFileFromDevice } from '../workspace/deviceFolder';
 import '../workspace/workspace.css';
 
 function FocusTimer({ minutes, onEnterFocus, onExitFocus }) {
@@ -168,10 +169,20 @@ function FocusWorkspace({ scope }) {
   useEffect(() => saveWorkspaceSession(scope, session), [scope, session]);
 
   const resources = snapshot?.[0] || [];
+  const deviceCopies = snapshot?.[2] || [];
+  const sourceConnectionId = auth?.localSpace?.choice === 'folder' && auth.localSpace.permission === 'granted'
+    ? auth.localSpace.folder?.connectionId || ''
+    : '';
+  const presentInDeviceFolder = useMemo(() => new Set(deviceCopies
+    .filter((copy) => copy.connectionId === sourceConnectionId && copy.present !== false)
+    .map((copy) => copy.resourceId)), [deviceCopies, sourceConnectionId]);
+  const visibleResources = useMemo(() => sourceConnectionId
+    ? resources.filter((item) => item.kind !== 'file' && item.kind !== 'folder' || presentInDeviceFolder.has(item.id))
+    : resources, [resources, sourceConnectionId, presentInDeviceFolder]);
   const fileLayoutKey = snapshot ? JSON.stringify(resources.filter((item) => item.kind === 'file' || item.kind === 'folder')
     .map(({ id, name, parentId, subjectId }) => [id, name, parentId, subjectId])) : null;
   const annotations = snapshot?.[1] || [];
-  const byId = useMemo(() => new Map(resources.map((item) => [item.id, item])), [resources]);
+  const byId = useMemo(() => new Map(visibleResources.map((item) => [item.id, item])), [visibleResources]);
   const tabs = session.tabs.map((id) => byId.get(id)).filter(Boolean);
   const active = byId.get(session.activeId) || tabs[0];
   const viewingPdf = active && workspaceFileType(active) === 'pdf';
@@ -191,6 +202,12 @@ function FocusWorkspace({ scope }) {
   const localSpaceLabel = auth?.localSpace?.folder
     ? auth.localSpace.folder.root.name
     : 'Browser space';
+
+  useEffect(() => {
+    if (sourceConnectionId && location.parentId && !byId.has(location.parentId)) {
+      setLocation((current) => ({ ...current, parentId: '' }));
+    }
+  }, [sourceConnectionId, location.parentId, byId]);
 
   useLayoutEffect(() => {
     if (!rightOpen || !focusRightHeading.current) return;
@@ -370,12 +387,13 @@ function FocusWorkspace({ scope }) {
           </>}
           onResize={(width) => resizePanel('left', width)}>
           {(toggle) => <WorkspaceExplorer hidden={!leftOpen} panelToggle={toggle} onSettings={() => setSettingsOpen(true)}
-            subjects={activeSubjects} topics={derivedTopics} todayTopics={todayTopics} resources={resources} byId={byId}
+            subjects={activeSubjects} topics={derivedTopics} todayTopics={todayTopics} resources={visibleResources} byId={byId}
             subjectId={location.subjectId} parentId={location.parentId} setLocation={(subjectId, parentId) => setLocation({ subjectId, parentId })}
             activeId={active?.id} openResources={tabs} onOpen={openResource} onCloseResource={closeTab} onError={setError}
+            onDeleteResource={setDeleteTarget}
             localSpaceLabel={localSpaceLabel}
             folderActions={currentFolder && <ResourceActions key={currentFolder.id + ':' + currentFolder.subjectId}
-              resource={currentFolder} subjects={activeSubjects} resources={resources} topics={derivedTopics}
+              resource={currentFolder} subjects={activeSubjects} resources={visibleResources} topics={derivedTopics}
               onUpdate={updateResource} onDelete={setDeleteTarget} onError={setError} />} />}
         </WorkspaceSidePanel>
 
@@ -484,12 +502,20 @@ function FocusWorkspace({ scope }) {
         </WorkspaceSidePanel>
       </div>
       <WorkspaceSettings open={settingsOpen} onClose={() => setSettingsOpen(false)}
-        preferences={preferences} onChange={setPreferences} subjects={subjectsById} fileLayoutKey={fileLayoutKey} onDeviceIssue={setError} />
-      <ConfirmDialog open={Boolean(deleteTarget)} destructive title="Delete resource" confirmLabel="Delete resource"
-        message={deleteTarget ? 'Remove “' + deleteTarget.name + '” from this workspace?' : ''}
+        preferences={preferences} onChange={setPreferences} subjects={subjectsById} fileLayoutKey={fileLayoutKey} onDeviceIssue={setError}
+        onFolderChange={auth?.refreshLocalSpace} />
+      <ConfirmDialog open={Boolean(deleteTarget)} destructive
+        title={deleteTarget?.kind === 'file' ? 'Delete file' : 'Delete resource'}
+        confirmLabel={deleteTarget?.kind === 'file' ? 'Delete file' : 'Delete resource'}
+        message={deleteTarget ? deleteTarget.kind === 'file' && sourceConnectionId
+          ? 'Delete “' + deleteTarget.name + '” from the selected folder and this workspace?'
+          : 'Remove “' + deleteTarget.name + '” from this workspace?' : ''}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={async () => {
           try {
+            if (deleteTarget?.kind === 'file' && sourceConnectionId) {
+              await deleteWorkspaceFileFromDevice(auth.localSpace.folder, deleteTarget);
+            }
             await deleteWorkspaceResource(deleteTarget.id);
             setDeleteTarget(null);
           } catch (error) { setError(error.message); setDeleteTarget(null); }

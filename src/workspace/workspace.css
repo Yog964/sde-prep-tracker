@@ -307,6 +307,10 @@
 .focus-entry-form { display: grid; gap: 5px; min-width: 0; }
 .focus-upload-topic { display: grid; gap: 4px; color: var(--text-secondary); }
 .focus-file-list { flex: 1 0 auto; min-height: 70px; padding: 4px 7px 10px; border-radius: 0 0 13px 13px; }
+.focus-file-entry { display: flex; align-items: center; gap: 2px; }
+.focus-file-entry > .focus-file-row { min-width: 0; flex: 1; }
+.focus-file-delete { flex: 0 0 28px; min-height: 28px; color: var(--text-muted); }
+.focus-file-delete:hover { color: var(--accent-coral-ink, #b42318); }
 .focus-file-row { display: flex; align-items: center; width: 100%; min-height: 34px; gap: 6px; padding: 5px 7px; border: 1px solid transparent; border-radius: 8px; color: var(--text-secondary); text-align: left; font-size: .75rem; }
 .focus-file-row:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
 .focus-file-row svg { flex-shrink: 0; color: var(--accent-blue-ink); }
@@ -366,8 +370,9 @@
 .focus-viewer { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .focus-pdf-viewer { position: relative; }
 .focus-pdf-stage { flex: 1; min-height: 0; overflow: auto; padding: 16px; background: color-mix(in srgb, var(--bg-canvas) 77%, var(--border-strong)); }
-.focus-pdf-sheet { position: relative; margin-inline: auto; background: white; color-scheme: light; box-shadow: 0 3px 16px #11182722; }
+.focus-pdf-sheet { position: relative; margin: 0 auto 16px; background: white; color-scheme: light; box-shadow: 0 3px 16px #11182722; }
 .focus-pdf-sheet canvas { display: block; max-width: none; }
+.focus-pdf-page-error { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: #991b1b; text-align: center; }
 .focus-pdf-sheet .textLayer { z-index: 2; }
 .focus-pdf-highlights { position: absolute; z-index: 1; inset: 0; pointer-events: none; }
 .focus-pdf-highlights mark { position: absolute; background: #ffcf3280; mix-blend-mode: multiply; }
